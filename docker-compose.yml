@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: server/Dockerfile
+    restart: unless-stopped     # come back after reboot / daemon restart
     ports:
       - "127.0.0.1:8000:8000"   # localhost only — Apache proxies externally
     volumes:
@@ -24,6 +25,7 @@ services:
         BASE_PATH: ${BASE_PATH:-/DriverQ}
     depends_on:
       - api
+    restart: unless-stopped     # come back after reboot / daemon restart
     ports:
       - "127.0.0.1:3000:3000"   # localhost only — Apache proxies externally
     security_opt:

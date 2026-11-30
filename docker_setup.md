@@ -74,3 +74,27 @@ docker compose up --build
 ```
 
 If you override `BASE_PATH`, open the app at `http://localhost:3000<BASE_PATH>/` instead.
+
+## Running in production (rootless Docker)
+
+On the server, start the stack detached so it outlives your SSH session:
+
+```bash
+docker compose up -d --build
+```
+
+Both services use `restart: unless-stopped`, so the containers come back
+automatically whenever the Docker daemon starts — e.g. after a server reboot.
+Without a restart policy, containers stopped by a reboot stay `Exited (0)` and
+Apache returns **503 Service Unavailable** for `/DriverQ/` and `/DriverQServer/`.
+
+This relies on the rootless daemon itself starting at boot, which requires
+lingering to be enabled for the user that owns it:
+
+```bash
+sudo loginctl enable-linger driverq
+systemctl --user enable docker   # run as the driverq user
+```
+
+`docker compose stop` / `down` is respected: `unless-stopped` does not restart
+containers you stopped deliberately.
