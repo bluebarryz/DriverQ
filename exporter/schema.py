@@ -92,7 +92,13 @@ CREATE TABLE IF NOT EXISTS intersection_traversals (
     observed_fraction             REAL NOT NULL, -- fraction of the connector observed
     n_arms                        INTEGER NOT NULL, -- road arms; <3 = not a real intersection
     entry_arm                     INTEGER NOT NULL, -- arm cluster ids from maneuver_utils.intersections
-    exit_arm                      INTEGER NOT NULL  -- (two-way road = one arm on both sides)
+    exit_arm                      INTEGER NOT NULL, -- (two-way road = one arm on both sides)
+    match_distance                REAL NOT NULL, -- mean distance to the nearest point of the connector
+    connector_width               REAL NOT NULL, -- width of the lane the connector joins
+    lane_fit                      TEXT NOT NULL, -- on_connector|lane_change|off_connector
+    lane_change_from_token        TEXT,          -- lane_change only: connector before the split
+    lane_change_to_token          TEXT,          -- lane_change only: connector from the split on
+    lane_change_split_frame       INTEGER        -- lane_change only: first frame on lane_change_to_token
 );
 
 -- One row per vehicle pair whose matched connector centerlines cross while
