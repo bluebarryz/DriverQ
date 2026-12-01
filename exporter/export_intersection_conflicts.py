@@ -7,6 +7,14 @@ The crossing point is the conflict point; each vehicle's (interpolated) frame
 of arrival there gives the post-encroachment time (PET) — the standard
 surrogate measure of how closely the two paths interacted in time.
 
+Only traversals that stay in their connector's lane are used: a traversal
+whose mean distance to its best connector exceeds half the connector's width
+('off_connector') is skipped, since that connector is about a lane away and
+its crossing point, PET and same-path test would be wrong. A traversal that
+changes lanes inside the intersection is on one connector before its split
+frame and on another from it, and can conflict with traffic on either; when
+several of its connector pairs cross, the pair with the smallest PET is kept.
+
 Scenario presets (CCFtap, CCCscp) are pure predicates over these rows joined
 with intersection_traversals: roles come from maneuver labels and arm ids, the
 crossing itself is established here. No approach-angle heuristics anywhere.
@@ -76,6 +84,21 @@ def _arrival_frame(
     return None
 
 
+def _segments(t: sqlite3.Row) -> list[tuple[str, int, int, int, int]]:
+    """(connector, first frame, last frame, first frame read, last frame read)
+    for each connector the vehicle drove in. The frames read for the arrival
+    overlap by one frame at a split so that a crossing there is interpolated."""
+    start, end = t["start_frame"], t["end_frame"]
+    lo, hi = start - WINDOW_PAD_FRAMES, end + WINDOW_PAD_FRAMES
+    if t["lane_fit"] != "lane_change":
+        return [(t["connector_token"], start, end, lo, hi)]
+    split = t["lane_change_split_frame"]
+    return [
+        (t["lane_change_from_token"], start, split - 1, lo, split),
+        (t["lane_change_to_token"], split, end, split - 1, hi),
+    ]
+
+
 def _vehicle_frames(
     conn: sqlite3.Connection, scene_token: str, vehicle: str, lo: int, hi: int
 ) -> list[tuple[int, float, float]]:
@@ -95,6 +118,40 @@ def _vehicle_frames(
     return [(r["frame_idx"], r["x"], r["y"]) for r in rows]
 
 
+def _segment_conflict(
+    conn: sqlite3.Connection, nusc_map: NuScenesMap, scene_token: str,
+    a: sqlite3.Row, b: sqlite3.Row, seg_a: tuple, seg_b: tuple,
+) -> tuple | None:
+    """(vehicle_a, vehicle_b, x, y, a_arrival, b_arrival, pet) where the two
+    vehicles' connectors cross while both are on them, else None."""
+    (conn_a, start_a, end_a, lo_a, hi_a), (conn_b, start_b, end_b, lo_b, hi_b) = seg_a, seg_b
+    if conn_a == conn_b:
+        return None  # same path: following, not crossing
+    if start_a > end_b + WINDOW_PAD_FRAMES or start_b > end_a + WINDOW_PAD_FRAMES:
+        return None
+    cl_a = connector_centerline(nusc_map, conn_a)
+    cl_b = connector_centerline(nusc_map, conn_b)
+    point = _conflict_point(cl_a, cl_b)
+    if point is None:
+        return None
+
+    arrivals = []
+    for t, cl, lo, hi in ((a, cl_a, lo_a, hi_a), (b, cl_b, lo_b, hi_b)):
+        frames = _vehicle_frames(conn, scene_token, t["vehicle_token"], lo, hi)
+        s_target = project_onto_polyline(cl, np.asarray(point))
+        arrivals.append(_arrival_frame(frames, cl, s_target))
+
+    pet = (
+        abs(arrivals[0] - arrivals[1]) * FRAME_SECONDS
+        if arrivals[0] is not None and arrivals[1] is not None
+        else None
+    )
+    return (
+        a["vehicle_token"], b["vehicle_token"], point[0], point[1],
+        arrivals[0], arrivals[1], pet,
+    )
+
+
 def _process_scene(
     conn: sqlite3.Connection, maps: dict[str, NuScenesMap], location: str,
     scene_token: str, scene_name: str,
@@ -103,9 +160,12 @@ def _process_scene(
         "DELETE FROM intersection_conflicts WHERE scene_token = ?", (scene_token,)
     )
     traversals = conn.execute(
-        """SELECT vehicle_token, intersection_token, connector_token, start_frame, end_frame
+        """SELECT vehicle_token, intersection_token, connector_token, start_frame,
+                  end_frame, lane_fit, lane_change_from_token, lane_change_to_token,
+                  lane_change_split_frame
            FROM intersection_traversals
-           WHERE scene_token = ? AND maneuver != 'unknown'""",
+           WHERE scene_token = ? AND maneuver != 'unknown'
+             AND lane_fit != 'off_connector'""",
         (scene_token,),
     ).fetchall()
 
@@ -117,42 +177,18 @@ def _process_scene(
     rows: list[tuple] = []
     for inter_token, group in by_intersection.items():
         for a, b in combinations(group, 2):
-            if a["connector_token"] == b["connector_token"]:
-                continue  # same path: following, not crossing
-            if (
-                a["start_frame"] > b["end_frame"] + WINDOW_PAD_FRAMES
-                or b["start_frame"] > a["end_frame"] + WINDOW_PAD_FRAMES
-            ):
-                continue
-            cl_a = connector_centerline(nusc_map, a["connector_token"])
-            cl_b = connector_centerline(nusc_map, b["connector_token"])
-            point = _conflict_point(cl_a, cl_b)
-            if point is None:
-                continue
-
-            arrivals = []
-            for t, cl in ((a, cl_a), (b, cl_b)):
-                frames = _vehicle_frames(
-                    conn, scene_token, t["vehicle_token"],
-                    t["start_frame"] - WINDOW_PAD_FRAMES,
-                    t["end_frame"] + WINDOW_PAD_FRAMES,
-                )
-                s_target = project_onto_polyline(cl, np.asarray(point))
-                arrivals.append(_arrival_frame(frames, cl, s_target))
-
-            pet = (
-                abs(arrivals[0] - arrivals[1]) * FRAME_SECONDS
-                if arrivals[0] is not None and arrivals[1] is not None
-                else None
-            )
-            rows.append(
-                (
-                    scene_token, inter_token,
-                    a["vehicle_token"], b["vehicle_token"],
-                    point[0], point[1],
-                    arrivals[0], arrivals[1], pet,
-                )
-            )
+            best = None  # (has no PET, PET, row); one row per vehicle pair
+            for seg_a in _segments(a):
+                for seg_b in _segments(b):
+                    row = _segment_conflict(conn, nusc_map, scene_token, a, b, seg_a, seg_b)
+                    if row is None:
+                        continue
+                    pet = row[-1]
+                    key = (pet is None, pet if pet is not None else 0.0)
+                    if best is None or key < best[0]:
+                        best = (key, (scene_token, inter_token, *row))
+            if best is not None:
+                rows.append(best[1])
 
     conn.executemany(
         """INSERT INTO intersection_conflicts
